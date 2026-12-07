@@ -133,25 +133,20 @@
      * Switch pagebuilder to another language variant on changing the language selector.
      */
     $("#language-selector select").on("change", function() {
-        let selectedLanguage = $(this).find("option:selected").val();
-
-        window.switchLanguage(selectedLanguage, function(success) {
-            if (success === false) {
-                $("#language-selector select")
-                    .val(window.currentLanguage)
-                    .selectpicker('refresh');
-                return;
-            }
-            activateLanguage(selectedLanguage);
-        });
+        window.switchLanguage($(this).val());
     });
 
+    let pendingActivation;
+    let changesTimer;
+
     /**
-     * Activate the given language variant in the pagebuilder.
-     *
-     * @param newLanguage
+     * The iframe finishes loading asynchronously. A switch is only complete
+     * once restrictions and builder scripts have been applied successfully.
      */
-    window.activateLanguage = function(newLanguage) {
+    window.activateLanguage = function(newLanguage, onReady, savedContainers) {
+        clearTimeout(changesTimer);
+        if (pendingActivation) clearTimeout(pendingActivation.timer);
+        pendingActivation = null;
         window.currentLanguage = newLanguage;
 
         // reset GrapesJS editor before loading the new language variant
@@ -171,6 +166,14 @@
         window.editor.getWrapper().find("[phpb-content-container]").forEach((container, index) => {
             container.set('custom-name', window.translations['page-content']);
 
+            if (savedContainers) {
+                // The snapshot already contains rendered components. GrapesJS
+                // omits traits from JSON, so rebind the block settings here.
+                container.components(savedContainers[index]);
+                restoreBlockSettings(container);
+                return;
+            }
+
             // reload components of this content container (adding all root phpb-block elements)
             container.components(window.contentContainerComponents[index]);
 
@@ -180,9 +183,37 @@
             // apply the stored block settings to the server-side rendered html
             applyBlockAttributesToComponents(container);
         });
+
+        pendingActivation = {onReady};
+        if (onReady) {
+            pendingActivation.timer = setTimeout(function() {
+                pendingActivation = null;
+                onReady(new Error('Canvas timeout'));
+            }, 30000);
+        }
     };
 
-    $(window).on('pagebuilder-page-loaded', function(event) {
+    function restoreBlockSettings(component) {
+        if (component.get('block-slug')) addSettingsToSidebar(component);
+        component.components().each(restoreBlockSettings);
+    }
+
+    $(window).on('pagebuilder-page-loaded', function() {
+        const activation = pendingActivation;
+        if (!activation) return;
+        pendingActivation = null;
+        clearTimeout(activation.timer);
+        try {
+            finishActivation();
+        } catch (error) {
+            if (!activation.onReady) throw error;
+            activation.onReady(error);
+            return;
+        }
+        if (activation.onReady) activation.onReady();
+    });
+
+    function finishActivation() {
         // Run scripts from inherited layout blocks first, while keeping the
         // editable page-content containers for their normal runner below.
         window.runScriptsOfComponentAndChildren(window.editor.getWrapper(), true);
@@ -193,11 +224,11 @@
         });
         window.setWaiting(false);
 
-        setTimeout(function() {
+        changesTimer = setTimeout(function() {
             window.changesOffset = window.editor.getModel().get('changesCount');
             window.afterInitialRendering = true;
         }, 250);
-    });
+    }
 
     /**
      * Replace phpb-block elements with the server-side rendered version of each block.

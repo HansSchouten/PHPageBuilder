@@ -9,6 +9,13 @@ let pageTranslationSynchronizer = createPageTranslationSynchronizer({
     defaultOriginLanguage: Object.keys(window.languages || {})[0] || window.currentLanguage
 });
 
+// A UI-only class must not increment the GrapesJS change count. The iframe
+// can also finish loading before the parent document's ready handler runs.
+window.setWaiting = function(value) {
+    const wrapper = window.editor.DomComponents.getWrapper().getEl();
+    if (wrapper) wrapper.classList.toggle('gjs-waiting', value);
+};
+
 $(document).ready(function() {
 
     window.pageData = {};
@@ -17,7 +24,7 @@ $(document).ready(function() {
     window.onbeforeunload = confirmExit;
     function confirmExit() {
         let changesCount = window.editor.getModel().get('changesCount') - window.changesOffset;
-        if (changesCount > 0) {
+        if (unsavedChanges || pendingRecovery || changesCount > 0) {
             return "Are you sure? There are unsaved changes.";
         }
     }
@@ -34,67 +41,254 @@ $(document).ready(function() {
      */
     $(document).bind("keydown", function(e){
         if(e.ctrlKey && e.which === 83) {
+            e.preventDefault();
+            if (busy || pendingRecovery) return false;
             // text-editor updates are not applied until focus is lost, so force GrapesJS update
             window.editor.store();
 
             saveAllTranslationsToServer();
-            e.preventDefault();
             return false;
         }
     });
 
-    /**
-     * Switch the pagebuilder to the given language.
-     * This stores the all data of the current language locally for later use and renders the given language variant on the server.
-     *
-     * @param newLanguage
-     * @param callback
-     */
-    window.switchLanguage = function(newLanguage, callback) {
-        window.setWaiting(true);
+    // Saving and switching both replace pageBlocks. Never run them concurrently.
+    let busy = false;
+    let pendingRecovery = null;
+    let sessionExpired = false;
+    let unsavedChanges = false;
 
-        saveCurrentTranslationLocally(function() {
-            let synchronization = synchronizeCurrentLanguageToAllVariants();
+    function setBusy(value, saving = false) {
+        busy = value;
+        const locked = busy || !!pendingRecovery;
+        $("#save-page").prop('disabled', locked).toggleClass('waiting', saving)
+            .find('.spinner-border').toggleClass('d-none', !saving);
+        $("#language-selector select").val(window.currentLanguage).prop('disabled', locked).selectpicker('refresh');
+        window.setWaiting(locked);
+        $('#phpb-retry').prop('disabled', busy);
+    }
 
-            let data = Object.assign({}, window.pageData, {
-                blocks: {[newLanguage]: window.pageBlocks[newLanguage]}
-            });
-
-            // render the language variant server-side
-            $.ajax({
-                type: "POST",
-                url: window.renderLanguageVariantUrl,
-                data: {
-                    data: JSON.stringify(data),
-                    language: newLanguage
-                },
-                success: function(response) {
-                    try {
-                        response = JSON.parse(response);
-                        window.pageBlocks[newLanguage] = response.dynamicBlocks ? response.dynamicBlocks : {};
-                        commitTranslationCheckpoint();
-                        callback(true);
-                    } catch (error) {
-                        rollbackLanguageSynchronization(synchronization);
-                        window.setWaiting(false);
-                        callback(false);
-                        console.error(error);
-                        window.toastr.error(window.translations['toastr-switching-language-failed']);
-                    }
-                },
-                error: function(error) {
-                    rollbackLanguageSynchronization(synchronization);
-                    window.setWaiting(false);
-                    callback(false);
-                    console.log(error);
-                    let errorMessage = error.statusText + ' ' + error.status;
-                    let responseMessage = error.responseJSON && error.responseJSON.message;
-                    errorMessage = responseMessage ? (errorMessage + ': "' + responseMessage + '"') : errorMessage;
-                    window.toastr.error(errorMessage);
-                    window.toastr.error(window.translations['toastr-switching-language-failed']);
-                }
-            });
+    function reportFailure(key, error, context = '') {
+        if (error.sessionExpired || [401, 419].includes(error.status)) {
+            sessionExpired = typeof window.phpbRefreshSession === 'function';
+        }
+        // Never include response HTML or page data in the notification.
+        let detail = error.message || error.name;
+        if (error.name && error.name !== 'Error') detail = error.name + ' · ' + detail;
+        if (typeof error.status === 'number') {
+            detail = error.status ? 'HTTP ' + error.status : 'Network / timeout';
+            if ([401, 419].includes(error.status)) detail += ' · ' + window.translations['toastr-check-session'];
+        }
+        console.error('[PHPageBuilder]', context, detail, error.stack || '');
+        const title = window.translations[key];
+        const message = [title, context, detail !== title && '(' + detail + ')'].filter(Boolean).join(' ');
+        window.toastr.error(message, null, {
+            escapeHtml: true, timeOut: 12000, extendedTimeOut: 2000
         });
+        showRecoveryActions();
+    }
+
+    function unexpectedResponse(response) {
+        const login = /<input\b[^>]*\btype\s*=\s*["']?password\b/i.test(response);
+        const error = new Error(window.translations[login ? 'toastr-check-session' : 'toastr-invalid-response']);
+        error.sessionExpired = login;
+        return error;
+    }
+
+    async function renderLanguage(language, blocks) {
+        const data = {...window.pageData, blocks: {[language]: blocks}};
+        const response = await $.ajax({
+            type: 'POST',
+            url: window.renderLanguageVariantUrl,
+            dataType: 'text',
+            timeout: 60000,
+            data: {data: JSON.stringify(data), language}
+        });
+        let result;
+        try {
+            result = JSON.parse(response);
+        } catch (error) {
+            throw unexpectedResponse(response);
+        }
+        if (!result || !Object.prototype.hasOwnProperty.call(result, 'dynamicBlocks') ||
+            typeof result.dynamicBlocks !== 'object') {
+            throw unexpectedResponse(response);
+        }
+        // The renderer returns null for an empty page. For a populated page
+        // require every stored placeholder before clearing the live canvas.
+        const rendered = result.dynamicBlocks || {};
+        for (const id of expectedBlockIds(data.components)) {
+            if (!rendered[id] || typeof rendered[id].html !== 'string' || !rendered[id].html.trim()) {
+                throw new Error(window.translations['toastr-missing-block'] + ' ' + id);
+            }
+        }
+        return rendered;
+    }
+
+    function expectedBlockIds(components) {
+        const ids = [];
+        function visit(item) {
+            if (Array.isArray(item)) item.forEach(visit);
+            else if (item && item.tagName === 'phpb-block') ids.push(item.attributes.id);
+            else if (item && item.components) visit(item.components);
+        }
+        visit(components);
+        return ids;
+    }
+
+    async function activateRenderedLanguage(language, rendered, savedContainers) {
+        // Activation consumes the rendered HTML. Keep the serialized source
+        // available even if rebuilding that language fails too.
+        window.pageBlocks = {...window.pageBlocks, [language]: rendered};
+        window.contentContainerComponents = JSON.parse(JSON.stringify(window.pageData.components));
+        await new Promise((resolve, reject) => {
+            window.activateLanguage(language, error => error ? reject(error) : resolve(), savedContainers);
+        });
+        const containers = window.editor.getWrapper().find('[phpb-content-container]');
+        if (containers.length !== window.pageData.components.length) {
+            throw new Error('Canvas: ' + containers.length + '/' + window.pageData.components.length + ' containers');
+        }
+        const mounted = new Set();
+        function collect(component) {
+            mounted.add(component.get('block-id'));
+            component.components().each(collect);
+        }
+        containers.forEach(collect);
+        for (const id of expectedBlockIds(window.pageData.components)) {
+            if (!mounted.has(id)) throw new Error(window.translations['toastr-missing-block'] + ' ' + id);
+        }
+    }
+
+    // Keep both the live, rendered components and the portable page data.
+    // Export only the portable page data, never the rendered editor or scripts.
+    function capturePage(language, blocks) {
+        const containers = window.editor.getWrapper().find('[phpb-content-container]');
+        return {
+            language,
+            page: JSON.stringify({...window.pageData, blocks}),
+            components: JSON.stringify(containers.map(container => container.components())),
+            styles: JSON.stringify(window.editor.getStyle()),
+            scripts: {...window.customBuilderScripts}
+        };
+    }
+
+    async function restorePage(snapshot) {
+        const {language, page, styles, components, scripts} = snapshot;
+        window.currentLanguage = language;
+        const {blocks, ...data} = JSON.parse(page);
+        window.pageData = data;
+        window.pageBlocks = blocks;
+        try {
+            window.customBuilderScripts = {...scripts};
+            window.editor.setStyle(JSON.parse(styles));
+            try {
+                // Restore without another render request, even when offline.
+                await activateRenderedLanguage(language, blocks[language], JSON.parse(components));
+            } catch (localError) {
+                console.warn('[PHPageBuilder] Local restore', localError);
+                const rendered = await renderLanguage(language, blocks[language]);
+                window.editor.setStyle(JSON.parse(styles));
+                await activateRenderedLanguage(language, rendered);
+            }
+            pendingRecovery = null;
+        } catch (error) {
+            window.pageBlocks = blocks;
+            pendingRecovery = snapshot;
+            reportFailure('toastr-recovery-failed', error, language);
+        }
+    }
+
+    async function refreshSession() {
+        if (!sessionExpired) return;
+        if (!await window.phpbRefreshSession()) {
+            throw new Error(window.translations['toastr-check-session']);
+        }
+        sessionExpired = false;
+        showRecoveryActions();
+    }
+
+    // A retry only restores the editor. Never replay a previous save request.
+    async function retryRecovery() {
+        if (busy || (!pendingRecovery && !sessionExpired)) return;
+        setBusy(true);
+        try {
+            await refreshSession();
+            if (pendingRecovery) await restorePage(pendingRecovery);
+            if (!pendingRecovery) {
+                showRecoveryActions();
+                window.toastr.success(window.translations['toastr-editor-ready']);
+            }
+        } catch (error) {
+            reportFailure('toastr-check-session', error);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    $(window).on('online', retryRecovery).on('focus', function() {
+        if (sessionExpired) retryRecovery();
+    });
+
+    function showRecoveryActions() {
+        $('#phpb-recovery').remove();
+        if (!pendingRecovery && !sessionExpired) return;
+        const labels = window.translations;
+        const panel = $('<div id="phpb-recovery" role="alert" class="alert alert-warning shadow position-fixed">')
+            .css({bottom: 12, left: 12, maxWidth: 'min(450px, 94vw)', zIndex: 1055}).appendTo('body');
+        if (pendingRecovery) {
+            $('<p class="mb-2">').text(labels['toastr-recovery-failed']).appendTo(panel);
+        }
+        if (sessionExpired) {
+            $('<p class="mb-2">').text(labels['toastr-check-session']).appendTo(panel);
+            if (window.phpbLoginUrl) {
+                $('<a class="btn btn-sm btn-primary mr-2" target="_blank" rel="noopener">')
+                    .attr('href', window.phpbLoginUrl).text(labels['recovery-login']).appendTo(panel);
+            }
+        }
+        $('<button type="button" id="phpb-retry" class="btn btn-sm btn-dark mr-2">')
+            .text(labels['recovery-retry']).on('click', retryRecovery).appendTo(panel);
+        if (pendingRecovery) {
+            $('<button type="button" id="phpb-backup" class="btn btn-sm btn-outline-dark">')
+                .text(labels['recovery-download']).on('click', function() {
+                    const file = new Blob([pendingRecovery.page], {type: 'application/json'});
+                    const link = document.createElement('a');
+                    link.href = URL.createObjectURL(file);
+                    link.download = 'pagebuilder-' + pendingRecovery.language + '-' + Date.now() + '.json';
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+                }).appendTo(panel);
+        }
+    }
+
+    window.switchLanguage = async function(newLanguage, callback) {
+        const source = window.currentLanguage;
+        if (busy || pendingRecovery || source === newLanguage) {
+            $("#language-selector select").val(source).selectpicker('refresh');
+            if (callback) callback(false);
+            return;
+        }
+
+        setBusy(true);
+        let synchronization, snapshot;
+        let success = false;
+        const context = source + ' → ' + newLanguage;
+        try {
+            await refreshSession();
+            await saveCurrentTranslationLocally();
+            unsavedChanges = unsavedChanges || window.editor.getModel().get('changesCount') > window.changesOffset;
+            synchronization = synchronizeCurrentLanguageToAllVariants();
+            const rendered = await renderLanguage(newLanguage, window.pageBlocks[newLanguage]);
+            snapshot = capturePage(source, synchronization.before);
+            await activateRenderedLanguage(newLanguage, rendered);
+            commitTranslationCheckpoint(source);
+            success = true;
+        } catch (error) {
+            if (synchronization) rollbackLanguageSynchronization(synchronization);
+            if (snapshot) await restorePage(snapshot);
+            reportFailure('toastr-switching-language-failed', error, context);
+        } finally {
+            setBusy(false);
+        }
+        if (callback) callback(success);
     };
 
     /**
@@ -126,58 +320,37 @@ $(document).ready(function() {
      * Accept the active language after a successful request as its next merge
      * baseline. Per-block origins determine which values it may propagate.
      */
-    function commitTranslationCheckpoint() {
+    function commitTranslationCheckpoint(language = window.currentLanguage) {
         pageTranslationSynchronizer.commitSourceBaseline(
             window.pageBlocks,
-            window.currentLanguage
+            language
         );
     }
 
     /**
-     * Store the all data of the current language locally for later use.
-     *
-     * @param callback
+     * Store the current language locally for later use.
      */
-    function saveCurrentTranslationLocally(callback) {
-        // use timeout to ensure the waiting spinner is fully displayed before the page briefly freezes due to high JS workload
-        setTimeout(function() {
-            let previousVariant = window.pageBlocks[window.currentLanguage] || {};
-            window.pageData = {
-                html: [],
-                components: [],
-                css: null,
-                style: null
-            };
-            window.pageBlocks[window.currentLanguage] = [];
+    async function saveCurrentTranslationLocally() {
+        // Let the waiting indicator paint before cloning the editor.
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const language = window.currentLanguage;
+        const containers = window.editor.getWrapper().find('[phpb-content-container]');
+        if (!containers.length) throw new Error('Canvas: 0 containers');
 
-            // Clone every content container first. The storage optimizer is
-            // intentionally allowed to mutate only these detached clones.
-            let storedPage = getContainersContentInStorageFormat(
-                window.editor.getWrapper().find("[phpb-content-container]")
-            );
-
-            storedPage.containers.forEach((data, index) => {
-
-                window.pageData['html'][index] = data.html;
-                window.pageData['components'][index] = data.components;
-
-                window.pageBlocks[window.currentLanguage] = {...window.pageBlocks[window.currentLanguage], ...data.blocks};
-                window.contentContainerComponents[index] = data.components;
-            });
-
-            pageTranslationSynchronizer.prepareSerializedVariant(
-                window.pageBlocks[window.currentLanguage],
-                previousVariant,
-                window.currentLanguage
-            );
-
-            window.pageData['style'] = storedPage.style;
-            window.pageData['css'] = storedPage.css;
-
-            if (callback) {
-                callback();
-            }
-        }, 200);
+        // Build the complete snapshot before publishing any changes. A clone
+        // or serialization error must leave the previous variant intact.
+        const storedPage = getContainersContentInStorageFormat(containers);
+        const variant = {};
+        storedPage.containers.forEach(container => Object.assign(variant, container.blocks));
+        pageTranslationSynchronizer.prepareSerializedVariant(variant, window.pageBlocks[language] || {}, language);
+        window.pageData = {
+            html: storedPage.containers.map(container => container.html),
+            components: storedPage.containers.map(container => container.components),
+            style: storedPage.style,
+            css: storedPage.css
+        };
+        window.pageBlocks[language] = variant;
+        window.contentContainerComponents = window.pageData.components;
     }
 
     /**
@@ -188,7 +361,8 @@ $(document).ready(function() {
      * must finish before an AI request can safely read the current content.
      */
     window.prepareCurrentPageForAi = function(callback) {
-        saveCurrentTranslationLocally(function() {
+        if (busy || pendingRecovery) return callback(null);
+        saveCurrentTranslationLocally().then(function() {
             let blocks = [];
             collectHtmlBlocksForAi(
                 window.pageBlocks[window.currentLanguage] || {},
@@ -200,6 +374,9 @@ $(document).ready(function() {
                 language: window.currentLanguage,
                 blocks: blocks
             });
+        }, function(error) {
+            reportFailure('toastr-saving-failed', error);
+            callback(null);
         });
     };
 
@@ -274,6 +451,7 @@ $(document).ready(function() {
     }
 
     window.applyAiPageHtmlBlocks = function(htmlBlocks, language, callback) {
+        if (busy || pendingRecovery) return false;
         language = language || window.currentLanguage;
         let variant = window.pageBlocks[language];
         if (! variant || ! Array.isArray(htmlBlocks)) {
@@ -445,44 +623,36 @@ $(document).ready(function() {
     /**
      * Save the data of all translation variants on the server.
      */
-    function saveAllTranslationsToServer() {
-        toggleSaving();
-
-        saveCurrentTranslationLocally(function() {
-            let synchronization = synchronizeCurrentLanguageToAllVariants();
-
-            let data = Object.assign({}, window.pageData, {
-                blocks: removeOldPageBlocks(window.pageBlocks)
-            });
-
-            $.ajax({
-                type: "POST",
+    async function saveAllTranslationsToServer() {
+        if (busy || pendingRecovery) return;
+        setBusy(true, true);
+        let synchronization;
+        try {
+            await refreshSession();
+            await saveCurrentTranslationLocally();
+            synchronization = synchronizeCurrentLanguageToAllVariants();
+            const data = {...window.pageData, blocks: removeOldPageBlocks(window.pageBlocks)};
+            const response = await $.ajax({
+                type: 'POST',
                 url: $("#save-page").data('url'),
-                data: {
-                    data: JSON.stringify(data)
-                },
-                success: function() {
-                    window.pageBlocks = data.blocks;
-                    commitTranslationCheckpoint();
-                    toggleSaving();
-                    window.toastr.success(window.translations['toastr-changes-saved']);
-
-                    setTimeout(function() {
-                        window.changesOffset = window.editor.getModel().get('changesCount');
-                    }, 250);
-                },
-                error: function(error) {
-                    rollbackLanguageSynchronization(synchronization);
-                    toggleSaving();
-                    console.log(error);
-                    let errorMessage = error.statusText + ' ' + error.status;
-                    let responseMessage = error.responseJSON && error.responseJSON.message;
-                    errorMessage = responseMessage ? (errorMessage + ': "' + responseMessage + '"') : errorMessage;
-                    window.toastr.error(errorMessage);
-                    window.toastr.error(window.translations['toastr-saving-failed']);
-                }
+                dataType: 'text',
+                data: {data: JSON.stringify(data)}
             });
-        });
+
+            // The store endpoint returns an empty body. A redirect to a login
+            // form can also return HTTP 200, but must never confirm a save.
+            if (response && response.trim()) throw unexpectedResponse(response);
+            window.pageBlocks = data.blocks;
+            commitTranslationCheckpoint();
+            unsavedChanges = false;
+            window.changesOffset = window.editor.getModel().get('changesCount');
+            window.toastr.success(window.translations['toastr-changes-saved']);
+        } catch (error) {
+            if (synchronization) rollbackLanguageSynchronization(synchronization);
+            reportFailure('toastr-saving-failed', error);
+        } finally {
+            setBusy(false);
+        }
     }
 
     /**
@@ -773,36 +943,6 @@ $(document).ready(function() {
     function generateId() {
         return 'ID' + (Date.now().toString(36)
             + Math.random().toString(36).substr(2, 5) + counter++).toUpperCase();
-    }
-
-    /**
-     * Set the page builder waiting status.
-     */
-    window.setWaiting = function(value) {
-        let wrapper = window.editor.DomComponents.getWrapper();
-        if (value) {
-            wrapper.addClass("gjs-waiting");
-        } else {
-            wrapper.removeClass("gjs-waiting");
-        }
-    };
-
-    /**
-     * Toggle the save button waiting status.
-     */
-    function toggleSaving() {
-        let button = $("#save-page");
-        button.blur();
-
-        if (button.hasClass('waiting')) {
-            button.attr("disabled", false);
-            button.removeClass('waiting');
-            button.find('.spinner-border').addClass('d-none');
-        } else {
-            button.attr("disabled", true);
-            button.addClass('waiting');
-            button.find('.spinner-border').removeClass('d-none');
-        }
     }
 
 });
