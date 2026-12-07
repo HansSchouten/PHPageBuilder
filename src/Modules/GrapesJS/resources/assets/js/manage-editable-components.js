@@ -1,5 +1,24 @@
 (function() {
 
+    const textEditableTags = [
+        'h1','h2','h3','h4','h5','h6','h7',
+        'p','small','b','strong','i','em','label','button',
+        'ol','ul','li','table'
+    ];
+
+    // Preserve rich text on the first parse. By the time restrictEditAccess
+    // runs, GrapesJS has already moved inline styles to temporary ID rules.
+    window.phpbShouldPreserveTextHtml = function(element) {
+        if (!textEditableTags.includes(element.localName) || !element.querySelector('[style]')) {
+            return false;
+        }
+
+        const block = element.closest('phpb-block');
+        return block && block.getAttribute('is-html') === 'true'
+            && !element.matches('[phpb-blocks-container], [phpb-content-container]')
+            && !element.querySelector('phpb-block, [phpb-blocks-container], [phpb-content-container], script');
+    };
+
     /**
      * After loading GrapesJS, add all theme blocks and activate the editable blocks in the main language.
      */
@@ -847,12 +866,6 @@
     function allowEditBasedOnComponentAttributes(component) {
         let htmlTag = component.get('tagName');
 
-        let textEditableTags = [
-            //'div','span', // needed for editable bootstrap alert, but cannot be used since divs (block containers) then cannot be removed
-            'h1','h2','h3','h4','h5','h6','h7',
-            'p','small','b','strong','i','em','label','button',
-            'ol', 'ul','li','table'
-        ];
         let otherEditableTags = [
             'img'
         ];
