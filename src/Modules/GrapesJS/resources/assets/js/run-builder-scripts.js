@@ -8,6 +8,9 @@
      * either editable page content or a reusable layout.
      */
     window.editor.on('component:create', component => {
+        // GrapesJS also fires this for every model in a clone. Its source
+        // already had the builder script extracted; keep its remaining HTML.
+        if (window.phpbCloningComponent) return;
         // extract the script tag of the given component (if it has one)
         if (component.components().length) {
             let lastChild = component.components().models[component.components().length - 1];

@@ -1,3 +1,5 @@
+import { noteBlockFailure } from './language-switch-diagnostics';
+
 (function() {
 
     const textEditableTags = [
@@ -143,7 +145,7 @@
      * The iframe finishes loading asynchronously. A switch is only complete
      * once restrictions and builder scripts have been applied successfully.
      */
-    window.activateLanguage = function(newLanguage, onReady, savedContainers) {
+    window.activateLanguage = function(newLanguage, onReady, savedContainers, trace) {
         clearTimeout(changesTimer);
         if (pendingActivation) clearTimeout(pendingActivation.timer);
         pendingActivation = null;
@@ -175,16 +177,20 @@
             }
 
             // reload components of this content container (adding all root phpb-block elements)
+            if (trace) trace.stage = 'load container ' + index;
             container.components(window.contentContainerComponents[index]);
 
             // replace phpb-block elements with the server-side rendered version of each block
+            if (trace) trace.stage = 'replace placeholders in container ' + index;
             replacePlaceholdersForRenderedBlocks(container);
 
             // apply the stored block settings to the server-side rendered html
+            if (trace) trace.stage = 'apply block settings in container ' + index;
             applyBlockAttributesToComponents(container);
         });
 
-        pendingActivation = {onReady};
+        if (trace) trace.stage = 'wait for canvas';
+        pendingActivation = {onReady, trace};
         if (onReady) {
             pendingActivation.timer = setTimeout(function() {
                 pendingActivation = null;
@@ -204,6 +210,7 @@
         pendingActivation = null;
         clearTimeout(activation.timer);
         try {
+            if (activation.trace) activation.trace.stage = 'initialize editing and builder scripts';
             finishActivation();
         } catch (error) {
             if (!activation.onReady) throw error;
@@ -251,7 +258,12 @@
         if (component.get('tagName') === 'phpb-block') {
             let id = component.attributes.attributes.id;
             if (window.pageBlocks[window.currentLanguage][id] !== undefined && window.pageBlocks[window.currentLanguage][id]['html'] !== undefined) {
-                newComponent = component.replaceWith(window.pageBlocks[window.currentLanguage][id]['html']);
+                try {
+                    newComponent = component.replaceWith(window.pageBlocks[window.currentLanguage][id]['html']);
+                } catch (error) {
+                    noteBlockFailure(error, component, 'parse rendered block');
+                    throw error;
+                }
                 window.pageBlocks[window.currentLanguage][id]['html'] = '';
             }
         }
@@ -344,7 +356,7 @@
      */
     window.editor.on('component:clone', function(component) {
         // if the clone is performed by the user, do not copy the block id and style identifier
-        if (! isCloningFromScript) {
+        if (! window.phpbCloningComponent) {
             let originalComponent = window.editor.getWrapper().find('.' + component.attributes['style-identifier'])[0];
 
             if (component.attributes['style-identifier'] !== undefined && component.attributes['style-identifier'] !== '') {
@@ -745,15 +757,19 @@
      *
      * @param component
      */
-    let isCloningFromScript = false;
     window.cloneComponent = function(component) {
-        isCloningFromScript = true;
-
-        let clone = component.clone();
-        deepCopyAttributes(component, clone);
-
-        isCloningFromScript = false;
-        return clone;
+        const alreadyCloning = window.phpbCloningComponent;
+        window.phpbCloningComponent = true;
+        try {
+            const clone = component.clone();
+            deepCopyAttributes(component, clone);
+            return clone;
+        } catch (error) {
+            noteBlockFailure(error, component, 'clone component');
+            throw error;
+        } finally {
+            window.phpbCloningComponent = alreadyCloning;
+        }
     };
 
     /**
@@ -783,13 +799,18 @@
      */
     function copyAttributes(component, targetComponent, copyGrapesAttributes, copyHtmlElementAttributes) {
         let componentAttributes = component.attributes.attributes;
-        for (let attribute in componentAttributes) {
-            if (copyHtmlElementAttributes) {
-                targetComponent.attributes.attributes[attribute] = componentAttributes[attribute];
+        try {
+            for (let attribute in componentAttributes) {
+                if (copyHtmlElementAttributes) {
+                    targetComponent.attributes.attributes[attribute] = componentAttributes[attribute];
+                }
+                if (copyGrapesAttributes) {
+                    targetComponent.attributes[attribute] = componentAttributes[attribute];
+                }
             }
-            if (copyGrapesAttributes) {
-                targetComponent.attributes[attribute] = componentAttributes[attribute];
-            }
+        } catch (error) {
+            noteBlockFailure(error, component, 'copy attributes');
+            throw error;
         }
     }
 

@@ -135,6 +135,16 @@ assert.ok(layoutBlock._classes.has(layoutBlock._elementAttributes['data-phpb-lay
 window.runScriptsOfComponentAndChildren(contentContainer);
 assert.deepEqual(executed, ['layout', 'page'], 'the regular content pass should still run page block scripts');
 
+// On an internal copy the source's builder script is already registered.
+// A remaining script belongs to the page and must survive the clone.
+const embeddedScript = scriptChild('embedded');
+const clonedBlock = createComponent({ 'block-id': 'page-block' }, [embeddedScript]);
+window.phpbCloningComponent = true;
+for (const callback of listeners['component:create']) callback(clonedBlock);
+window.phpbCloningComponent = false;
+assert.deepEqual(clonedBlock._children, [embeddedScript]);
+assert.equal(window.customBuilderScripts['page-block'], pageScript.toHTML());
+
 assert.match(lifecycleSource, /runScriptsOfComponentAndChildren\(window\.editor\.getWrapper\(\),\s*true\)/,
     'page-load lifecycle should start a layout pass at the wrapper and skip page-content containers');
 
