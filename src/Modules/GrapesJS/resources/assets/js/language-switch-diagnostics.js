@@ -52,7 +52,11 @@ export function describeSwitchError(error) {
     // exceptions (especially JSON parser errors) may quote the page or response.
     let reason;
     if (error.sessionExpired) reason = 'session expired';
-    else if (message === labels['toastr-invalid-response']) reason = 'invalid render response';
+    else if (error.status === 0) {
+        if (error.statusText === 'timeout') reason = 'request timeout';
+        else if (['abort', 'canceled'].includes(error.statusText)) reason = 'request aborted';
+        else reason = 'no HTTP response';
+    } else if (message === labels['toastr-invalid-response']) reason = 'invalid render response';
     else if (message === labels['toastr-check-session']) reason = 'session check failed';
     else if (message.startsWith(missing) && identifier(message.slice(missing.length))) reason = message;
     else if (/^Canvas(?: timeout|: [0-9/]+ containers)$/.test(message)) reason = message;

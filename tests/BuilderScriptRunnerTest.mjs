@@ -148,4 +148,19 @@ assert.equal(window.customBuilderScripts['page-block'], pageScript.toHTML());
 assert.match(lifecycleSource, /runScriptsOfComponentAndChildren\(window\.editor\.getWrapper\(\),\s*true\)/,
     'page-load lifecycle should start a layout pass at the wrapper and skip page-content containers');
 
+// Switching languages reloads the injection script in the same iframe.
+const injection = await readFile(new URL('page-injection.js', runnerPath), 'utf8');
+const messages = [];
+const inputs = {};
+const listen = (type, fn) => (inputs[type] ||= []).push(fn);
+const iframe = vm.createContext({
+    window: { addEventListener: listen, parent: { postMessage: message => messages.push(message) } },
+    document: { addEventListener: listen },
+});
+for (let i = 0; i < 3; i++) vm.runInContext(injection, iframe);
+assert.equal(inputs.keydown.length, 1);
+assert.equal(inputs.touchstart.length, 1);
+inputs.touchstart[0]();
+assert.deepEqual(messages, ['page-loaded', 'page-loaded', 'page-loaded', 'touch-start']);
+
 console.log('Builder script runner tests passed.');

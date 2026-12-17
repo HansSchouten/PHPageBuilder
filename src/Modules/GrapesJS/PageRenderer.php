@@ -220,10 +220,12 @@ class PageRenderer
 
         if (isset($data['html']) && is_array($data['html'])) {
             $html = $this->parseShortcodes($data['html'][$mainContainerIndex]);
-            // render html for each content container, to ensure all rendered blocks are accessible in the pagebuilder
+            // The main container is already registered by parseShortcodes above.
             if (phpb_in_editmode()) {
-                foreach ($data['html'] as $contentContainerHtml) {
-                    $this->parseShortcodes($contentContainerHtml);
+                foreach ($data['html'] as $index => $contentContainerHtml) {
+                    if ((string) $index !== (string) $mainContainerIndex) {
+                        $this->parseShortcodes($contentContainerHtml);
+                    }
                 }
             }
         }

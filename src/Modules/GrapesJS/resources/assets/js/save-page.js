@@ -98,6 +98,7 @@ $(document).ready(function() {
 
     async function renderLanguage(language, blocks, trace) {
         const data = {...window.pageData, blocks: {[language]: blocks}};
+        const startedAt = performance.now();
         const request = $.ajax({
             type: 'POST',
             url: window.renderLanguageVariantUrl,
@@ -105,7 +106,12 @@ $(document).ready(function() {
             timeout: 60000,
             data: {data: JSON.stringify(data), language}
         });
-        const response = await request;
+        let response;
+        try {
+            response = await request;
+        } finally {
+            if (trace) trace.requestMs = Math.round(performance.now() - startedAt);
+        }
         if (trace) {
             trace.stage = 'validate render response';
             trace.renderStatus = request.status;
@@ -788,12 +794,22 @@ $(document).ready(function() {
      */
     function withIsolatedComponentIds(callback) {
         let componentReferences = window.editor.DomComponents.componentsById;
+        // Storage replaces nested clones with placeholders. Remember their
+        // class collections before they disappear from the detached tree.
+        const cloneClasses = [];
+        function rememberClasses(component) {
+            if (window.phpbCloningComponent) cloneClasses.push(component.get('classes'));
+        }
+        window.editor.on('component:create', rememberClasses);
         window.editor.DomComponents.componentsById = [];
 
         try {
             return callback();
         } finally {
             window.editor.DomComponents.componentsById = componentReferences;
+            window.editor.off('component:create', rememberClasses);
+            // Unsubscribe the discarded clones from shared CSS selectors.
+            cloneClasses.forEach(classes => classes.reset([], {silent: true}));
         }
     }
 

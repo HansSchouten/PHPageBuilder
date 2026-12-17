@@ -1,1 +1,1 @@
-(()=>{window.addEventListener("keydown",function(e){if(e.ctrlKey&&e.key==="s")return e.preventDefault(),!1});window.parent.postMessage("page-loaded","*");document.addEventListener("touchstart",e=>{window.parent.postMessage("touch-start","*")});})();
+(()=>{document.phpbInputHandlersInstalled||(document.phpbInputHandlersInstalled=!0,window.addEventListener("keydown",function(e){e.ctrlKey&&e.key==="s"&&e.preventDefault()}),document.addEventListener("touchstart",()=>{window.parent.postMessage("touch-start","*")}));window.parent.postMessage("page-loaded","*");})();

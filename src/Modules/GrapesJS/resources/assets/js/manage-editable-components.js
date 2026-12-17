@@ -141,6 +141,67 @@ import { noteBlockFailure } from './language-switch-diagnostics';
     let pendingActivation;
     let changesTimer;
 
+    // A block can be mounted several times while its wrappers are replaced.
+    // The final tree no longer contains all the models and views we created.
+    const canvasComponents = new Set();
+    const canvasViewIds = new Set();
+    window.editor.on('component:add component:mount', function(component) {
+        if (component === window.editor.getWrapper()) return;
+        canvasComponents.add(component);
+        if (component.view) canvasViewIds.add(component.view.cid);
+    });
+
+    // GrapesJS 0.15 clears the undo stack but keeps tracking old models.
+    // Only detach them when discarding a whole canvas, never on a normal
+    // block edit that the user should still be able to undo.
+    function clearLanguageCanvas() {
+        const editor = window.editor;
+        const rules = editor.getStyle();
+        const removedRules = new Set(rules.models);
+        function release(model) {
+            if (!model) return;
+            editor.UndoManager.remove(model);
+            editor.getModel().stopListening(model);
+        }
+        editor.DomComponents.clear();
+        editor.DomComponents.componentsById = [];
+        editor.UndoManager.clear();
+
+        // The Backbone adapter bundled with GrapesJS 0.15.9 retains bound
+        // callbacks in a shared map even after View.remove(). Keep the editor
+        // panels and permanent wrapper intact.
+        const events = window.Backbone?.View?.prototype.eventNsMap;
+        if (events) {
+            canvasViewIds.forEach(id => delete events['.delegateEvents' + id]);
+        }
+        canvasViewIds.clear();
+
+        const unusedSelectors = new Set();
+        canvasComponents.forEach(component => {
+            release(component);
+            release(component.components());
+            const classes = component.get('classes');
+            release(classes);
+            // Shared selectors keep references to all their collections.
+            classes.each(selector => {
+                if (/^ID[A-Z0-9]{14,}$/.test(selector.get('name'))) unusedSelectors.add(selector);
+            });
+            classes.reset([], {silent: true});
+        });
+        canvasComponents.clear();
+
+        // Only discard generated selectors that no surviving rule uses.
+        rules.each(rule => removedRules.delete(rule));
+        removedRules.forEach(rule => {
+            release(rule);
+            rule.getSelectors().each(selector => {
+                if (selector.getFullName().startsWith('#')) unusedSelectors.add(selector);
+            });
+        });
+        rules.each(rule => rule.getSelectors().each(selector => unusedSelectors.delete(selector)));
+        editor.SelectorManager.getAll().remove([...unusedSelectors]);
+    }
+
     /**
      * The iframe finishes loading asynchronously. A switch is only complete
      * once restrictions and builder scripts have been applied successfully.
@@ -153,9 +214,7 @@ import { noteBlockFailure } from './language-switch-diagnostics';
 
         // reset GrapesJS editor before loading the new language variant
         window.editor.select();
-        window.editor.DomComponents.clear();
-        window.editor.DomComponents.componentsById = [];
-        window.editor.UndoManager.clear();
+        clearLanguageCanvas();
 
         // remove any script tags from previous languages
         window.editor.Canvas.getDocument().querySelectorAll("script").forEach(function(node) {
@@ -229,6 +288,9 @@ import { noteBlockFailure } from './language-switch-diagnostics';
             restrictEditAccess(container);
             window.runScriptsOfComponentAndChildren(container);
         });
+        // The selector panel defers its refresh. Target the actual selection
+        // instead of creating unused tag views for the last styled block.
+        window.editor.trigger('component:toggled', window.editor.getSelected());
         window.setWaiting(false);
 
         changesTimer = setTimeout(function() {
@@ -451,46 +513,25 @@ import { noteBlockFailure } from './language-switch-diagnostics';
      */
     function applyBlockAttributesToComponents(component) {
         if (component.attributes.tagName === 'phpb-block') {
-            let container = component.parent();
-            let clone = cloneComponent(component);
+            // Move existing models out of the temporary wrapper before
+            // replacing it. The temporary flag keeps their ID styles intact.
+            // This avoids cloning every subtree twice at each nesting level.
+            const children = component.components().models.slice();
+            component.components().remove(children, {temporary: true, avoidStore: true});
 
-            // since component is a <phpb-block> that should be removed and replaced by its children,
-            // the component's parent's child that has the id of the <phpb-block> component needs to be replaced
+            const attributes = component.attributes.attributes;
+            const dynamic = attributes['is-html'] === 'false';
             let blockRootComponent;
-            if (component.attributes.attributes['is-html'] === 'false') {
-                container.components().each(function(componentSibling) {
-                    if (componentSibling.cid === component.cid) {
-                        // replace the <phpb-block> by the actual component
-                        // the component is wrapped with a wrapper element to allow block styling (via a unique .style-identifier selector)
-                        let wrapperElement = ('wrapper' in component.attributes.attributes) ? component.attributes.attributes['wrapper'] : 'div';
-                        blockRootComponent = component.replaceWith({tagName: wrapperElement});
-                        blockRootComponent.attributes['is-style-wrapper'] = true;
-                        clone.components().each(function(componentChild) {
-                            blockRootComponent.append(cloneComponent(componentChild));
-                        });
-                    }
-                });
+            if (!dynamic && children.length === 1) {
+                blockRootComponent = component.replaceWith(children[0]);
             } else {
-                container.components().each(function(componentSibling) {
-                    if (componentSibling.cid === component.cid) {
-                        // if the <phpb-block> has one direct child, replace it by its only child
-                        // else, replace it by a wrapper div to allow block styling (via a unique .style-identifier selector)
-                        if (clone.components().length === 1) {
-                            let firstChild = cloneComponent(clone.components().models[0]);
-                            blockRootComponent = component.replaceWith(firstChild);
-                        } else {
-                            blockRootComponent = component.replaceWith({tagName: 'div'});
-                            blockRootComponent.attributes['is-style-wrapper'] = true;
-                            clone.components().each(function(componentChild) {
-                                blockRootComponent.append(cloneComponent(componentChild));
-                            });
-                        }
-                    }
-                });
+                const tagName = dynamic && attributes.wrapper ? attributes.wrapper : 'div';
+                blockRootComponent = component.replaceWith({tagName});
+                blockRootComponent.attributes['is-style-wrapper'] = true;
+                blockRootComponent.append(children, {avoidStore: true});
             }
-            component.remove();
 
-            copyAttributes(clone, blockRootComponent, true, false);
+            copyAttributes(component, blockRootComponent, true, false);
             // add all settings of this component to the settings panel in the sidebar
             addSettingsToSidebar(blockRootComponent);
             // recursive call to find and replace <phpb-block> elements of nested blocks (loaded via shortcodes)
